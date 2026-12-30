@@ -7,6 +7,7 @@ original Gift Catalog, presets, authentication, or Minecraft command pipeline.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
@@ -156,6 +157,7 @@ class EventSystem:
         self._loaded_account = ""
         self._event_counts = {"like": 0, "share": 0, "follow": 0, "like_commands": 0, "share_commands": 0}
         self._context = None
+        self._gift_sequence_lock: asyncio.Lock | None = None
 
     def bind(self, backend, data_dir: str | Path):
         self.backend = backend
@@ -352,6 +354,33 @@ class EventSystem:
                 return value
         return None
 
+    async def _run_gift_sequence(self, event: Any, command_factory):
+        """Publish the Gift Icon first, then run the original Gift command pipeline."""
+        lock = self._gift_sequence_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._gift_sequence_lock = lock
+
+        async with lock:
+            try:
+                import gift_overlay
+                overlay = getattr(gift_overlay, "GIFT_OVERLAY", None)
+                published = bool(overlay and await overlay.handle_gift(event))
+                if published:
+                    await asyncio.sleep(1.0)
+            except Exception as exc:
+                # Overlay errors must never prevent the original Minecraft gift command.
+                print(
+                    "VoxelLive Gift sequence: overlay gagal (%s); command tetap dilanjutkan."
+                    % type(exc).__name__,
+                    flush=True,
+                )
+
+            result = command_factory()
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
     def _patch_placeholder_context(self):
         import contextvars
         manager = self
@@ -372,6 +401,10 @@ class EventSystem:
                             manager.observe_room(event)
                         token = manager._context.set((handle, display, stable_id))
                         try:
+                            if name == "process_tiktok_gift" and event is not None:
+                                return await manager._run_gift_sequence(
+                                    event, lambda: function(*args, **kwargs)
+                                )
                             return await function(*args, **kwargs)
                         finally:
                             manager._context.reset(token)
@@ -394,6 +427,10 @@ class EventSystem:
                         async def wait_result():
                             async_token = manager._context.set((handle, display, stable_id))
                             try:
+                                if name == "process_tiktok_gift" and event is not None:
+                                    return await manager._run_gift_sequence(
+                                        event, lambda: result
+                                    )
                                 return await result
                             finally:
                                 manager._context.reset(async_token)
@@ -405,6 +442,11 @@ class EventSystem:
                 return sync_wrapper
 
             setattr(self.backend, function_name, wrap_event_function(original, function_name))
+            if function_name == "process_tiktok_gift":
+                try:
+                    setattr(self.backend, "_voxellive_gift_overlay_central_dispatch", True)
+                except Exception:
+                    pass
 
         # Catch any remaining placeholders on the final Minecraft sender call.
         for sender_name in ("send_minecraft_command_async", "send_minecraft_command"):
