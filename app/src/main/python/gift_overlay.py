@@ -509,17 +509,17 @@ class GiftOverlayManager:
     async def handle_gift(self, event: Any):
         config = self._runtime_config()
         if not config["enabled"]:
-            return
+            return False
         gift_id, gift_name, gift = self._gift_identity(event)
         rule = self._rule_for(config, gift_id, gift_name)
         if not rule or not rule.get("enabled"):
-            return
+            return False
         # Streakable Gifts can send intermediate updates. Only publish the final
         # count so the amount displayed is not repeated or incremented twice.
         streakable = bool(_read(gift, "streakable", "is_streakable", default=False))
         repeat_end = bool(_read(event, "repeat_end", "repeatEnd", default=not streakable))
         if streakable and not repeat_end:
-            return
+            return False
         handle, display = self._sender(event)
         sender_value = display if rule.get("sender_field") == "display_name" else handle
         payload = {
@@ -535,6 +535,7 @@ class GiftOverlayManager:
             "animation": rule.get("animation", "glow_rotate_pulse"),
         }
         await asyncio.to_thread(self._push_event, payload)
+        return True
 
     def _push_event(self, payload: dict):
         config = self.get_config(include_secret=True)
@@ -593,6 +594,13 @@ class GiftOverlayManager:
         }
 
     def _patch_tiktok_client(self):
+        if getattr(self.server, "_voxellive_gift_overlay_central_dispatch", False):
+            self._patched_client = True
+            print(
+                "VoxelLive Gift Overlay: memakai urutan terpusat (icon dahulu, command +1 detik).",
+                flush=True,
+            )
+            return
         try:
             import TikTokLive
             import TikTokLive.events as events
